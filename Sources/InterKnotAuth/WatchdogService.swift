@@ -60,13 +60,13 @@ enum WatchdogPhase: Equatable {
         case .monitoring: return "监测中"
         case .waitingForNetwork: return "等待网络"
         case .checking: return "检测中"
-        case .authenticating: return "正在重连"
+        case .authenticating: return "正在认证"
         case .waitingToRetry(let seconds): return "等待重试（\(seconds) 秒）"
         }
     }
 }
 
-/// Armed only after a verified login. Transport failures never disarm recovery.
+/// Owns initial connectivity checks and subsequent recovery. Running is not proof of connectivity.
 @MainActor
 final class WatchdogService {
     struct Timing {
@@ -90,6 +90,7 @@ final class WatchdogService {
     private var retryIndex = 0
     private var retryAt: Date?
     private var authenticating = false
+    private var initialConnectionVerified = false
     private(set) var isRunning = false
     private(set) var phase: WatchdogPhase = .stopped {
         didSet { if oldValue != phase { stateChanged(phase) } }
@@ -115,10 +116,11 @@ final class WatchdogService {
         probeTask?.cancel()
     }
 
-    func start() {
+    func start(verifiedConnection: Bool = false) {
         guard !isRunning else { return }
+        initialConnectionVerified = verifiedConnection
         isRunning = true
-        phase = .monitoring
+        phase = verifiedConnection ? .monitoring : .checking
         observer.start { [weak self] path in self?.pathChanged(path) }
         ticker = Task { [weak self, interval = timing.fallback] in
             while !Task.isCancelled {
@@ -154,6 +156,7 @@ final class WatchdogService {
         guard isRunning else { return }
         authenticating = false
         if success {
+            initialConnectionVerified = true
             invalidateChecks()
             retryAt = nil
             retryIndex = 0
@@ -170,13 +173,14 @@ final class WatchdogService {
         guard isRunning, !authenticating else { return }
         invalidateChecks()
         if reachable {
+            initialConnectionVerified = true
             retryIndex = 0
             retryAt = nil
             phase = .monitoring
             reachabilityChanged(true)
         } else {
             reachabilityChanged(false)
-            guard snapshot?.available != false else { phase = .waitingForNetwork; return }
+            guard snapshot?.available == true else { phase = .waitingForNetwork; return }
             if let retryAt, retryAt > Date() {
                 scheduleCheck(after: retryAt.timeIntervalSinceNow)
                 return
@@ -187,7 +191,7 @@ final class WatchdogService {
 
     func checkNow() {
         guard isRunning, !authenticating, probeTask == nil, scheduledCheck == nil else { return }
-        guard snapshot?.available != false else { phase = .waitingForNetwork; return }
+        guard snapshot?.available == true else { phase = .waitingForNetwork; return }
         if let retryAt, retryAt > Date() { return }
         phase = .checking
         let currentEpoch = epoch
@@ -219,7 +223,13 @@ final class WatchdogService {
         guard isRunning, path != snapshot else { return }
         let first = snapshot == nil
         snapshot = path
-        if first && path.available { return } // Login was just verified on this path.
+        if first && path.available {
+            // A first system notification must not cancel an explicit login already in progress.
+            guard !authenticating, !initialConnectionVerified else { return }
+            phase = .checking
+            scheduleCheck(after: timing.debounce)
+            return
+        }
         invalidateChecks()
         authenticating = false
         retryAt = nil

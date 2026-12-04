@@ -26,10 +26,11 @@ enum AppError: LocalizedError {
 final class ConfigStore {
     private let fileURL: URL
 
-    init() {
+    init(fileURL: URL? = nil) {
+        if let fileURL { self.fileURL = fileURL; return }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("InterKnotAuth", isDirectory: true)
-        fileURL = base.appendingPathComponent("settings.json")
+        self.fileURL = base.appendingPathComponent("settings.json")
     }
 
     func load() -> AppSettings {
@@ -97,7 +98,13 @@ final class ConfigStore {
     }
 }
 
-final class CredentialStore {
+protocol CredentialStoring {
+    func save(password: String, for account: String)
+    func password(for account: String, allowUserPrompt: Bool) -> String?
+    func delete(account: String)
+}
+
+final class CredentialStore: CredentialStoring {
     private let service = "InterKnotAuth"
 
     func save(password: String, for account: String) {

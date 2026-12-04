@@ -29,11 +29,12 @@ final class AppModel: ObservableObject {
     @Published var redirectURLInput: String = ""
     @Published var showManualParseSheet: Bool = false
 
-    private let configStore = ConfigStore()
-    private let credentialStore = CredentialStore()
+    private let configStore: ConfigStore
+    private let credentialStore: any CredentialStoring
+    private let pathObserver: NetworkPathObserving?
     private let authenticator = AuthenticationService()
     private let studentDialer = StudentDialerService()
-    private let probeService = ConnectivityProbeService()
+    private let probeService: ConnectivityProbeService
     private let easyTier = EasyTierService()
     private let webUI = LocalWebServer()
     private var watchdog: WatchdogService?
@@ -47,27 +48,41 @@ final class AppModel: ObservableObject {
     private var isLogoutInProgress = false
     private var isApplyingLaunchAtLogin = false
     private var lastSessionUsername = ""
-    private var recoveryRequest: LoginRequest?
+    private var automaticLoginRequest: LoginRequest?
     private var recoveryRequiresParameterRefresh = false
     private var isAutomaticLogin = false
+    private var automaticConnectionPaused = false
 
-    init() {
-        var loaded = configStore.load()
+    init(settings initialSettings: AppSettings? = nil, configStore: ConfigStore = ConfigStore(),
+         credentialStore: any CredentialStoring = CredentialStore(), pathObserver: NetworkPathObserving? = nil,
+         probeService: ConnectivityProbeService = ConnectivityProbeService(), startOnLaunch: Bool = true) {
+        self.configStore = configStore
+        self.credentialStore = credentialStore
+        self.pathObserver = pathObserver
+        self.probeService = probeService
+        var loaded = initialSettings ?? configStore.load()
         loaded.username = loaded.username.sanitizedAccountIdentifier
         loaded.accountHistory = Self.normalizedAccountHistory(loaded.accountHistory)
         settings = loaded
         log("欢迎使用 InterKnot for macOS")
         log("配置已加载")
         bindAutoSave()
-        reconcileLaunchAtLogin()
+        if startOnLaunch { reconcileLaunchAtLogin() }
 
-        if loaded.autoShare {
+        if startOnLaunch && loaded.autoShare {
             startEasyTierServer()
         }
-        if loaded.autoConnect, loaded.savePassword, !loaded.username.isEmpty {
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 600_000_000)
-                login()
+        guard startOnLaunch else { return }
+        Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: 600_000_000) } catch { return }
+            guard let self, !self.automaticConnectionPaused else { return }
+            if self.settings.enableWatchdog {
+                self.enableAutomaticConnection()
+            } else if self.settings.autoConnect, self.settings.savePassword, !self.settings.username.isEmpty {
+                // Legacy one-shot startup login when continuous maintenance is disabled.
+                self.password = self.credentialStore.password(for: self.settings.username, allowUserPrompt: false) ?? ""
+                if !self.password.isEmpty { self.login() }
+                else { self.log("启动登录等待可用密码，请读取密码或手动登录") }
             }
         }
     }
@@ -110,6 +125,7 @@ final class AppModel: ObservableObject {
         if case .loggingIn = connectionState, force {
             log("强制重连：取消当前认证请求")
         }
+        if !automatic { automaticConnectionPaused = false }
         loginTask?.cancel()
         probeTask?.cancel()
         probeGeneration += 1
@@ -121,7 +137,7 @@ final class AppModel: ObservableObject {
         let generation = loginGeneration
 
         isAutomaticLogin = automatic
-        let username = automatic ? (recoveryRequest?.username ?? settings.username)
+        let username = automatic ? (automaticLoginRequest?.username ?? settings.username)
             : (account?.username.isEmpty == false ? account!.username : settings.username)
         let userIP = account?.userIP.isEmpty == false ? account!.userIP : settings.wlanUserIP
         if !automatic, account == nil,
@@ -132,7 +148,7 @@ final class AppModel: ObservableObject {
         }
         let request = LoginRequest(
             username: username,
-            password: automatic ? (recoveryRequest?.password ?? password) : password,
+            password: automatic ? (!password.isEmpty ? password : (automaticLoginRequest?.password ?? "")) : password,
             userIP: userIP,
             mode: settings.loginMode
         )
@@ -144,8 +160,13 @@ final class AppModel: ObservableObject {
             return
         }
 
-        watchdog?.authenticationStarted()
         connectionState = .loggingIn
+        if settings.enableWatchdog {
+            if watchdog == nil { recoveryRequiresParameterRefresh = true }
+            automaticLoginRequest = request
+            startWatchdogIfNeeded()
+        }
+        watchdog?.authenticationStarted()
         logLoginRoute(request, usesStudentDialer: willUseStudentDialer)
         log("准备认证：\(request.username)")
 
@@ -234,7 +255,7 @@ final class AppModel: ObservableObject {
                     self.handleLoginFailure("连接验证失败：5 秒内未确认外网可达，请检查认证参数或检测目标")
                     return
                 }
-                self.recoveryRequest = effectiveRequest
+                self.automaticLoginRequest = effectiveRequest
                 self.recoveryRequiresParameterRefresh = false
                 self.isAutomaticLogin = false
                 self.connectionState = .connected(result.message)
@@ -248,7 +269,7 @@ final class AppModel: ObservableObject {
                 self.configStore.save(self.settings)
                 self.log("连接验证成功：\(result.message)")
                 self.watchdog?.authenticationFinished(success: true)
-                self.startWatchdogIfNeeded()
+                self.startWatchdogIfNeeded(verifiedConnection: true)
             } catch is CancellationError {
                 await MainActor.run {
                     guard self.isCurrentLogin(generation) else { return }
@@ -269,7 +290,8 @@ final class AppModel: ObservableObject {
     }
 
     func logout() {
-        recoveryRequest = nil
+        automaticConnectionPaused = true
+        automaticLoginRequest = nil
         isAutomaticLogin = false
         isLogoutInProgress = true
         loginGeneration += 1
@@ -418,6 +440,7 @@ final class AppModel: ObservableObject {
     }
 
     func checkConnectivity() {
+        enableAutomaticConnection()
         guard connectionState != .loggingIn else { return }
         guard !isProbing else { return }
         guard !isLogoutInProgress, connectionState != .loggingOut else { return }
@@ -453,17 +476,44 @@ final class AppModel: ObservableObject {
             level: result.success ? "INFO" : "ERROR")
     }
 
-    func startWatchdogIfNeeded() {
-        guard settings.enableWatchdog, watchdog == nil, recoveryRequest != nil else { return }
-        guard case .connected = connectionState else { return }
+    func enableAutomaticConnection() {
+        guard settings.enableWatchdog, !automaticConnectionPaused, !isLogoutInProgress, watchdog == nil else { return }
+        let username = settings.username.sanitizedAccountIdentifier
+        guard !username.isEmpty, username == settings.username else {
+            if watchdogState != "等待账号密码" { log("自动保持联网等待有效的主账号和密码") }
+            watchdogState = "等待账号密码"
+            return
+        }
+        let availablePassword: String
+        if !password.isEmpty { availablePassword = password }
+        else if settings.savePassword {
+            availablePassword = credentialStore.password(for: username, allowUserPrompt: false) ?? ""
+        } else { availablePassword = "" }
+        guard !availablePassword.isEmpty else {
+            if watchdogState != "等待账号密码" { log("自动保持联网等待可用密码；请手动输入，或点击读取密码以完成 Keychain 授权") }
+            watchdogState = "等待账号密码"
+            return
+        }
+        automaticLoginRequest = LoginRequest(username: username, password: availablePassword,
+                                             userIP: settings.wlanUserIP, mode: settings.loginMode)
+        recoveryRequiresParameterRefresh = true
+        if connectionState != .loggingIn {
+            connectionState = .recovering("自动保持联网已启用，等待网络检测")
+        }
+        startWatchdogIfNeeded()
+    }
+
+    func startWatchdogIfNeeded(verifiedConnection: Bool = false) {
+        guard settings.enableWatchdog, !automaticConnectionPaused, watchdog == nil, automaticLoginRequest != nil else { return }
         let service = WatchdogService(
+            observer: pathObserver,
             probe: { [weak self] in
                 guard let self else { return false }
                 let targets = self.settings.probeURLs.isEmpty ? AppSettings.defaultProbeURLs : self.settings.probeURLs
                 return await self.probeService.measure(urlStrings: targets, stopOnFirstSuccess: true).contains(where: \.success)
             },
             reconnect: { [weak self] in
-                guard let self, !self.isLogoutInProgress, self.recoveryRequest != nil else { return }
+                guard let self, !self.isLogoutInProgress, self.automaticLoginRequest != nil else { return }
                 self.log("看门狗触发自动重连")
                 self.login(automatic: true)
             },
@@ -486,7 +536,7 @@ final class AppModel: ObservableObject {
             reachabilityChanged: { [weak self] reachable in
                 guard let self, !self.isLogoutInProgress else { return }
                 if reachable {
-                    guard self.recoveryRequest != nil, self.connectionState != .loggingIn else { return }
+                    guard self.automaticLoginRequest != nil, self.connectionState != .loggingIn else { return }
                     self.connectionState = .connected("看门狗已验证外网可达")
                 } else {
                     self.markConnectivityLost("外网不可达，将自动重连")
@@ -494,8 +544,8 @@ final class AppModel: ObservableObject {
             }
         )
         watchdog = service
-        service.start()
-        log("看门狗已启动：系统网络监听 + 30 秒检测兜底")
+        service.start(verifiedConnection: verifiedConnection)
+        log("自动保持联网已启用：首次联网与掉线恢复统一监测（系统网络监听 + 30 秒兜底）")
     }
 
     func stopWatchdog() {
@@ -528,8 +578,9 @@ final class AppModel: ObservableObject {
         isAutomaticLogin = false
         studentDialer.stopHeartbeat()
         if pauseRecovery {
+            automaticConnectionPaused = true
             stopWatchdog()
-            recoveryRequest = nil
+            automaticLoginRequest = nil
             connectionState = .failed(message)
             log("自动恢复已暂停，请检查账号配置后手动登录", level: "ERROR")
         } else {
@@ -613,8 +664,12 @@ final class AppModel: ObservableObject {
             .sink { [weak self] enabled in
                 Task { @MainActor in
                     guard let self, self.settings.enableWatchdog == enabled else { return }
-                    if enabled { self.startWatchdogIfNeeded() }
-                    else {
+                    if enabled {
+                        self.automaticConnectionPaused = false
+                        if case .connected = self.connectionState, self.automaticLoginRequest != nil {
+                            self.startWatchdogIfNeeded(verifiedConnection: true)
+                        } else { self.enableAutomaticConnection() }
+                    } else {
                         if self.isAutomaticLogin {
                             self.invalidateNetworkOperations()
                             self.connectionState = .failed("自动重连已取消")
@@ -627,12 +682,23 @@ final class AppModel: ObservableObject {
 
         $settings
             .sink { [weak self] value in
-                guard let self, let request = self.recoveryRequest,
+                guard let self, let request = self.automaticLoginRequest,
                       request.username != value.username || request.mode != value.loginMode else { return }
+                let accountChanged = request.username != value.username
                 self.invalidateNetworkOperations()
                 self.stopWatchdog()
-                self.recoveryRequest = nil
+                self.automaticLoginRequest = nil
+                if accountChanged { self.password = "" }
                 self.connectionState = .idle
+                Task { @MainActor [weak self] in self?.enableAutomaticConnection() }
+            }
+            .store(in: &cancellables)
+
+        Publishers.CombineLatest($password.removeDuplicates(), $settings.removeDuplicates())
+            .dropFirst()
+            .debounce(for: .milliseconds(800), scheduler: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.enableAutomaticConnection()
             }
             .store(in: &cancellables)
 

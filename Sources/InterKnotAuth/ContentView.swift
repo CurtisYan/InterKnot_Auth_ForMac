@@ -388,20 +388,23 @@ private struct SettingsView: View {
         Form {
             Section("启动") {
                 Toggle("开机自动启动", isOn: $model.settings.launchAtLogin)
-                Toggle("启动后自动登录", isOn: $model.settings.autoConnect)
+                Toggle("启动后尝试一次登录", isOn: $model.settings.autoConnect)
                     .onChange(of: model.settings.autoConnect) { enabled in
                         if enabled {
                             model.settings.savePassword = true
                         }
                     }
                 Toggle("记住密码到 macOS Keychain", isOn: $model.settings.savePassword)
-                Text("启动后自动登录需要保存密码。开启自动登录时会同时开启 Keychain 保存。")
+                Text("启动登录需要保存密码。下方“自动保持联网”开启时，会统一接管首次联网和后续恢复。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             Section("后台运行") {
-                Toggle("登录后开启看门狗", isOn: $model.settings.enableWatchdog)
+                Toggle("自动保持联网（看门狗）", isOn: $model.settings.enableWatchdog)
+                Text("有可用账号密码即开始监测，首次认证暂时失败也会重试。手动注销后暂停，点击登录或重新开启本选项可恢复。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Toggle("自动更新认证 IP", isOn: $model.settings.autoUpdateUserIP)
             }
 

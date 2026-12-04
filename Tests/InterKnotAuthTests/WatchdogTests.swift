@@ -2,7 +2,7 @@ import XCTest
 @testable import InterKnotAuth
 
 @MainActor
-private final class FakePathObserver: NetworkPathObserving {
+final class FakePathObserver: NetworkPathObserving {
     var handler: ((NetworkPathSnapshot) -> Void)?
     var starts = 0
     var stops = 0
@@ -24,7 +24,7 @@ final class WatchdogTests: XCTestCase {
     }
 
     @MainActor
-    func testInactiveWatchdogDoesNotRecoverFirstFailedLogin() async {
+    func testDisabledWatchdogDoesNotAttemptAuthentication() async {
         let observer = FakePathObserver()
         var attempts = 0
         let service = WatchdogService(observer: observer, probe: { false }, reconnect: { attempts += 1 },
@@ -47,7 +47,7 @@ final class WatchdogTests: XCTestCase {
         let service = WatchdogService(observer: observer, timing: .init(fallback: 0.02, debounce: 0.01),
             probe: { probes += 1; return false }, reconnect: { attempts += 1 }, stateChanged: { _ in },
             networkChanged: { paths.append($0) }, reachabilityChanged: { XCTAssertFalse($0) })
-        service.start()
+        service.start(verifiedConnection: true)
         observer.emit(true)
         observer.emit(false)
         XCTAssertEqual(service.phase, .waitingForNetwork)
@@ -71,7 +71,7 @@ final class WatchdogTests: XCTestCase {
         let service = WatchdogService(observer: observer, timing: .init(fallback: 100, debounce: 0.02),
             probe: { probes += 1; return true }, reconnect: { XCTFail("Reachable path needs no login") },
             stateChanged: { _ in }, networkChanged: { _ in pathChanges += 1 }, reachabilityChanged: { XCTAssertTrue($0) })
-        service.start()
+        service.start(verifiedConnection: true)
         observer.emit(true, "old")
         observer.emit(true, "new")
         observer.emit(true, "new")
@@ -95,7 +95,7 @@ final class WatchdogTests: XCTestCase {
                 service.authenticationStarted()
                 service.authenticationFinished(success: attempts >= 3)
             }, stateChanged: { phases.append($0) }, networkChanged: { _ in }, reachabilityChanged: { XCTAssertFalse($0) })
-        service.start()
+        service.start(verifiedConnection: true)
         observer.emit(true)
         service.checkNow()
         await eventually { attempts == 3 }
@@ -111,7 +111,7 @@ final class WatchdogTests: XCTestCase {
         var attempts = 0
         let service = WatchdogService(observer: observer, probe: { XCTFail("Already probed by user"); return false },
             reconnect: { attempts += 1 }, stateChanged: { _ in }, networkChanged: { _ in }, reachabilityChanged: { XCTAssertFalse($0) })
-        service.start()
+        service.start(verifiedConnection: true)
         observer.emit(true)
         service.reportReachability(false)
         XCTAssertEqual(attempts, 1)
@@ -126,7 +126,7 @@ final class WatchdogTests: XCTestCase {
         var attempts = 0
         let service = WatchdogService(observer: observer, timing: .init(fallback: 0.01, debounce: 0.01, retryDelays: [0.02]),
             probe: { false }, reconnect: { attempts += 1 }, stateChanged: { _ in }, networkChanged: { _ in }, reachabilityChanged: { _ in })
-        service.start()
+        service.start(verifiedConnection: true)
         observer.emit(true)
         let staleHandler = observer.handler
         service.authenticationStarted()
@@ -147,7 +147,7 @@ final class WatchdogTests: XCTestCase {
             await withCheckedContinuation { continuation = $0 }
         }, reconnect: { XCTFail("Old task must be ignored") }, stateChanged: { _ in }, networkChanged: { _ in },
            reachabilityChanged: { reachableEvents.append($0) })
-        service.start()
+        service.start(verifiedConnection: true)
         observer.emit(true)
         service.checkNow()
         service.checkNow()
@@ -166,7 +166,7 @@ final class WatchdogTests: XCTestCase {
         var attempts = 0
         let service = WatchdogService(observer: observer, timing: .init(fallback: 0.02), probe: { false },
             reconnect: { attempts += 1 }, stateChanged: { _ in }, networkChanged: { _ in }, reachabilityChanged: { _ in })
-        service.start()
+        service.start(verifiedConnection: true)
         observer.emit(true)
         await eventually { attempts == 1 }
         XCTAssertEqual(service.phase, .authenticating)
@@ -191,7 +191,7 @@ extension WatchdogTests {
         let observer = FakePathObserver()
         let service = WatchdogService(observer: observer, timing: .init(fallback: 100, retryDelays: [15, 30, 60]),
             probe: { false }, reconnect: {}, stateChanged: { _ in }, networkChanged: { _ in }, reachabilityChanged: { _ in })
-        service.start()
+        service.start(verifiedConnection: true)
         observer.emit(true)
         service.authenticationStarted()
         service.authenticationFinished(success: false)
@@ -214,7 +214,7 @@ extension WatchdogTests {
         var attempts = 0
         let service = WatchdogService(observer: observer, timing: .init(fallback: 100, retryDelays: [0.03]),
             probe: { false }, reconnect: { attempts += 1 }, stateChanged: { _ in }, networkChanged: { _ in }, reachabilityChanged: { _ in })
-        service.start()
+        service.start(verifiedConnection: true)
         observer.emit(true)
         service.authenticationStarted()
         service.authenticationFinished(success: false)
@@ -222,6 +222,97 @@ extension WatchdogTests {
         XCTAssertEqual(attempts, 0)
         await eventually { attempts == 1 }
         XCTAssertTrue(service.isRunning)
+        service.stop()
+    }
+}
+
+extension WatchdogTests {
+    @MainActor
+    func testStartupWithoutPriorLoginDetectsOfflineAndAuthenticates() async {
+        let observer = FakePathObserver()
+        var attempts = 0
+        var events: [Bool] = []
+        let service = WatchdogService(observer: observer, timing: .init(fallback: 100, debounce: 0.01),
+            probe: { false }, reconnect: { attempts += 1 }, stateChanged: { _ in },
+            networkChanged: { _ in }, reachabilityChanged: { events.append($0) })
+        service.start()
+        XCTAssertEqual(service.phase, .checking)
+        observer.emit(true)
+        await eventually { attempts == 1 }
+        XCTAssertEqual(events, [false])
+        XCTAssertEqual(service.phase, .authenticating)
+        service.stop()
+    }
+
+    @MainActor
+    func testFirstAuthenticationFailureContinuesUntilVerifiedSuccess() async {
+        let observer = FakePathObserver()
+        var attempts = 0
+        var service: WatchdogService!
+        service = WatchdogService(observer: observer, timing: .init(fallback: 100, debounce: 0.01, retryDelays: [0.01, 0.02]),
+            probe: { false }, reconnect: {
+                attempts += 1
+                service.authenticationStarted()
+                service.authenticationFinished(success: attempts == 3)
+            }, stateChanged: { _ in }, networkChanged: { _ in }, reachabilityChanged: { XCTAssertFalse($0) })
+        service.start()
+        observer.emit(true)
+        await eventually { attempts == 3 }
+        XCTAssertEqual(service.phase, .monitoring)
+        XCTAssertTrue(service.isRunning)
+        service.stop()
+    }
+
+    @MainActor
+    func testStartupWithoutPhysicalNetworkWaitsThenRecovers() async {
+        let observer = FakePathObserver()
+        var probes = 0
+        var attempts = 0
+        let service = WatchdogService(observer: observer, timing: .init(fallback: 0.01, debounce: 0.01),
+            probe: { probes += 1; return false }, reconnect: { attempts += 1 }, stateChanged: { _ in },
+            networkChanged: { _ in }, reachabilityChanged: { _ in })
+        service.start()
+        service.checkNow()
+        observer.emit(false)
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(probes, 0)
+        XCTAssertEqual(attempts, 0)
+        XCTAssertEqual(service.phase, .waitingForNetwork)
+        observer.emit(true)
+        await eventually { attempts == 1 }
+        service.stop()
+    }
+
+    @MainActor
+    func testInitialPathNotificationDoesNotCancelExplicitLogin() async {
+        let observer = FakePathObserver()
+        var pathChanges = 0
+        let service = WatchdogService(observer: observer, timing: .init(fallback: 100, debounce: 0.01),
+            probe: { XCTFail("Login already in progress"); return false }, reconnect: { XCTFail("Duplicate login") },
+            stateChanged: { _ in }, networkChanged: { _ in pathChanges += 1 }, reachabilityChanged: { _ in })
+        service.start()
+        service.authenticationStarted()
+        observer.emit(true)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(pathChanges, 0)
+        XCTAssertEqual(service.phase, .authenticating)
+        service.authenticationFinished(success: true)
+        XCTAssertEqual(service.phase, .monitoring)
+        service.stop()
+    }
+
+    @MainActor
+    func testStartupAlreadyOnlineDoesNotSubmitCredentials() async {
+        let observer = FakePathObserver()
+        var verified = false
+        let service = WatchdogService(observer: observer, timing: .init(fallback: 100, debounce: 0.01),
+            probe: { true }, reconnect: { XCTFail("Already online") }, stateChanged: { _ in },
+            networkChanged: { _ in }, reachabilityChanged: { verified = $0 })
+        service.start()
+        XCTAssertFalse(verified)
+        observer.emit(true)
+        await eventually { verified }
+        XCTAssertEqual(service.phase, .monitoring)
         service.stop()
     }
 }
